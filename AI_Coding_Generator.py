@@ -1,11 +1,11 @@
 import os
 import warnings
+from datetime import datetime, timezone
+
 import streamlit as st
-from crewai import Agent, Task, Crew, Process, LLM
-from crewai_tools import SerperDevTool, ScrapeWebsiteTool
+from crewai import LLM, Agent, Crew, Process, Task
 from dotenv import load_dotenv
 from pymongo import MongoClient
-from datetime import datetime
 
 load_dotenv()
 
@@ -15,32 +15,17 @@ MODEL = os.getenv("GEMINI_MODEL", "gemini/gemini-3.8-flash")
 # Suppress warnings
 warnings.filterwarnings("ignore")
 
-# Load environment variables from .env file
-def load_env_variables():
-    load_dotenv()
-    google_api_key = os.getenv("GOOGLE_API_KEY")
-    serper_api_key = os.getenv("SERPER_API_KEY")
-    mongodb_uri = os.getenv("MONGODB_URI")
+# The tabs shown for a finished task, in the order the agents run
+STAGES = ["Plan", "Code", "Bug report", "Review"]
 
-    if not google_api_key:
-        raise ValueError("GOOGLE_API_KEY not found in .env file.")
-    if not serper_api_key:
-        st.warning("SERPER_API_KEY not found in .env file. Search functionality might be limited.")
-    if not mongodb_uri:
-        st.warning("MONGODB_URI not found in .env file. Database functionality might be limited.")
-
-    return google_api_key, serper_api_key, mongodb_uri
-
-# Initialize MongoDB client
+# Connect to MongoDB, or return None so the app carries on without history
 def initialize_mongodb(mongodb_uri):
     try:
-        client = MongoClient(mongodb_uri)
-        db = client["ai_coding_db"]
-        collection = db["coding_tasks"]
-        st.success("Connected to MongoDB successfully.")
-        return collection
+        client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5000)
+        client.admin.command("ping")  # MongoClient connects lazily, so check it really works
+        return client["ai_coding_db"]["coding_tasks"]
     except Exception as e:
-        st.error(f"Error connecting to MongoDB: {e}")
+        st.warning(f"Could not connect to MongoDB, so tasks won't be saved: {e}")
         return None
 
 # Initialize LLM
@@ -53,17 +38,10 @@ def initialize_llm(google_api_key):
             temperature=0.7,
             top_p=0.95,
         )
-        st.success(f"CrewAI LLM initialized successfully with {MODEL}.")
         return llm
     except Exception as e:
         st.error(f"Error initializing CrewAI LLM: {e}")
         return None
-
-# Initialize tools
-def initialize_tools(serper_api_key):
-    search_tool = SerperDevTool(api_key=serper_api_key) if serper_api_key else None
-    scraper_tool = ScrapeWebsiteTool()
-    return search_tool, scraper_tool
 
 # Define agents
 def define_agents(llm):
@@ -162,12 +140,21 @@ def run_coding_crew(language, problem_description, llm):
         agents=[code_planner, code_developer, code_debugger, code_reviewer],
         tasks=[planning_task, development_task, debugging_task, review_task],
         process=Process.sequential,
-        verbose=True,
-        llm=llm
+        verbose=True
     )
 
     result = coding_crew.kickoff()
-    return result
+    # Every agent's work, not only the last one's
+    return {stage: output.raw for stage, output in zip(STAGES, result.tasks_output)}
+
+# Show a finished task, one tab per agent
+def show_result(result):
+    if isinstance(result, str):  # saved by an older version, which kept only the review
+        st.write(result)
+        return
+    for tab, stage in zip(st.tabs(STAGES), STAGES):
+        with tab:
+            st.markdown(result.get(stage) or "Nothing was returned for this step.")
 
 # Streamlit app
 def main():
@@ -175,20 +162,17 @@ def main():
     st.title("AI Coding Agent")
     st.write("Enter a programming language and problem description to generate, debug, and review code.")
 
-    # Load environment variables
-    google_api_key, serper_api_key, mongodb_uri = load_env_variables()
-
-    # Initialize MongoDB
-    collection = initialize_mongodb(mongodb_uri) if mongodb_uri else None
-
-    # Initialize LLM
-    llm = initialize_llm(google_api_key)
-    if not llm:
-        st.error("Exiting due to LLM initialization failure.")
+    google_api_key = os.getenv("GOOGLE_API_KEY")
+    if not google_api_key:
+        st.error("GOOGLE_API_KEY is missing. Copy .env.example to .env, add your key and restart the app.")
         return
 
-    # Initialize tools
-    search_tool, scraper_tool = initialize_tools(serper_api_key)
+    mongodb_uri = os.getenv("MONGODB_URI")
+    collection = initialize_mongodb(mongodb_uri) if mongodb_uri else None
+
+    llm = initialize_llm(google_api_key)
+    if not llm:
+        return
 
     # Input fields
     language = st.text_input("Programming Language (e.g., Python, JavaScript, Java, C++)", value="Python")
@@ -198,13 +182,17 @@ def main():
 
     # Button to generate code
     if st.button("Generate Code"):
-        if not language or not problem_description:
+        if not language.strip() or not problem_description.strip():
             st.error("Please provide both a programming language and a problem description.")
             return
 
         with st.spinner("Generating code, plan, debugging report, and review..."):
             # Run the coding crew
-            final_report = run_coding_crew(language, problem_description, llm)
+            try:
+                result = run_coding_crew(language, problem_description, llm)
+            except Exception as e:
+                st.error(f"The agents could not finish: {e}")
+                return
 
             # Store in MongoDB
             if collection is not None:
@@ -212,8 +200,8 @@ def main():
                     task_data = {
                         "language": language,
                         "problem_description": problem_description,
-                        "result": str(final_report),
-                        "timestamp": datetime.utcnow()
+                        "result": result,
+                        "timestamp": datetime.now(timezone.utc)
                     }
                     collection.insert_one(task_data)
                     st.success("Task data saved to MongoDB.")
@@ -221,8 +209,8 @@ def main():
                     st.warning(f"Failed to save to MongoDB: {e}")
 
             # Display results
-            st.subheader("Final Coding Report")
-            st.write(final_report)
+            st.subheader("Result")
+            show_result(result)
 
     # Display history from MongoDB
     if collection is not None:
@@ -231,7 +219,7 @@ def main():
             tasks = collection.find().sort("timestamp", -1).limit(5)
             for task in tasks:
                 with st.expander(f"{task['language']}: {task['problem_description']} ({task['timestamp'].strftime('%Y-%m-%d %H:%M:%S')})"):
-                    st.write(task["result"])
+                    show_result(task["result"])
         except Exception as e:
             st.warning(f"Failed to retrieve tasks from MongoDB: {e}")
 

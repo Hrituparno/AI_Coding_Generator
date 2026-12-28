@@ -1,5 +1,4 @@
 crewai[google-genai]
-crewai-tools
 streamlit
 python-dotenv
 pymongo
