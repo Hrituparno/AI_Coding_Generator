@@ -1,0 +1,2 @@
+# Count the app, not the notebook, in the language bar
+*.ipynb linguist-documentation
