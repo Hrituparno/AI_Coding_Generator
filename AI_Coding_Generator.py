@@ -7,6 +7,11 @@ from dotenv import load_dotenv
 from pymongo import MongoClient
 from datetime import datetime
 
+load_dotenv()
+
+# Gemini models are retired over time, so the model can be changed without editing code
+MODEL = os.getenv("GEMINI_MODEL", "gemini/gemini-3.8-flash")
+
 # Suppress warnings
 warnings.filterwarnings("ignore")
 
@@ -42,13 +47,13 @@ def initialize_mongodb(mongodb_uri):
 def initialize_llm(google_api_key):
     try:
         llm = LLM(
-            model="gemini/gemini-1.5-flash-latest",
+            model=MODEL,
             api_key=google_api_key,
             max_tokens=2000,
             temperature=0.7,
             top_p=0.95,
         )
-        st.success("CrewAI LLM initialized successfully with gemini/gemini-1.5-flash-latest.")
+        st.success(f"CrewAI LLM initialized successfully with {MODEL}.")
         return llm
     except Exception as e:
         st.error(f"Error initializing CrewAI LLM: {e}")
@@ -202,7 +207,7 @@ def main():
             final_report = run_coding_crew(language, problem_description, llm)
 
             # Store in MongoDB
-            if collection:
+            if collection is not None:
                 try:
                     task_data = {
                         "language": language,
@@ -220,7 +225,7 @@ def main():
             st.write(final_report)
 
     # Display history from MongoDB
-    if collection:
+    if collection is not None:
         st.subheader("Previous Coding Tasks")
         try:
             tasks = collection.find().sort("timestamp", -1).limit(5)
